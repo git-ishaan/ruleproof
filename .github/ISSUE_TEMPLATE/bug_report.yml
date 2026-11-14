@@ -1,0 +1,24 @@
+name: Bug report
+description: Something doesn't work as documented
+labels: [bug]
+body:
+  - type: input
+    id: command
+    attributes:
+      label: Command
+      placeholder: ruleproof run --agent claude:haiku --only R3eb3
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: ruleproof's output. Leave out private rules or code you can't share.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: ruleproof version, agent and version, Node version, OS
+      placeholder: ruleproof 0.1.0, Claude Code 2.1.311, Node 24.11, macOS 15

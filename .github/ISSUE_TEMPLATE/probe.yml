@@ -1,0 +1,22 @@
+name: Probe for a common rule
+description: Share a probe that tests a rule many projects have
+labels: [probe]
+body:
+  - type: input
+    id: rule
+    attributes:
+      label: The rule
+      placeholder: Run the tests before committing.
+    validations:
+      required: true
+  - type: textarea
+    id: probe
+    attributes:
+      label: The probe file
+      render: yaml
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Results you've seen (agent, trials, with/without counts)
