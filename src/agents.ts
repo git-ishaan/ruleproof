@@ -51,9 +51,11 @@ export function agentCommand(a: AgentSpec, task: string): { bin: string; args: s
         shell: false,
       };
     case "codex":
-      return { bin: "codex", args: ["exec", "--full-auto", "--skip-git-repo-check", "--json", ...(a.model ? ["--model", a.model] : []), task], shell: false };
+      // codex-cli 0.144: exec is non-interactive; the sandbox allows writes inside the worktree only.
+      return { bin: "codex", args: ["exec", "--sandbox", "workspace-write", "--skip-git-repo-check", "--json", ...(a.model ? ["--model", a.model] : []), task], shell: false };
     case "gemini":
-      return { bin: "gemini", args: ["-p", task, "--yolo", "--output-format", "json", ...(a.model ? ["--model", a.model] : [])], shell: false };
+      // Gemini CLI 0.22: the prompt is positional (-p is deprecated); --yolo accepts actions.
+      return { bin: "gemini", args: ["--yolo", "--output-format", "json", ...(a.model ? ["--model", a.model] : []), task], shell: false };
     case "custom":
       return { bin: a.command!, args: [], shell: true };
   }
