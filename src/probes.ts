@@ -1,5 +1,5 @@
 /** Probe files: for one rule, a small task where the rule matters and a deterministic checker. */
-import { execFile } from "node:child_process";
+import { exec, execFile } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -7,6 +7,8 @@ import { parse, stringify } from "yaml";
 import type { Rule } from "./parse.js";
 
 const run = promisify(execFile);
+/** A shell command through the platform shell (sh, or cmd.exe on Windows), quoting left to the shell. */
+export const shell = promisify(exec);
 
 export type Checker =
   | { type: "command"; run: string; expect?: number }
@@ -27,7 +29,8 @@ export interface Probe {
 
 export class ProbeError extends Error {}
 
-export const PROBE_DIR = join("ruleproof", "probes");
+/** Relative to the repository root; forward slashes so messages read the same everywhere. */
+export const PROBE_DIR = "ruleproof/probes";
 export const TODO = "TODO";
 
 function fail(where: string, msg: string): never {
@@ -209,7 +212,7 @@ export async function check(c: Checker, cwd: string, base: string, timeoutSec = 
     case "command": {
       const expect = c.expect ?? 0;
       try {
-        await run(process.platform === "win32" ? "cmd" : "sh", process.platform === "win32" ? ["/d", "/s", "/c", c.run] : ["-c", c.run], { cwd, timeout: timeoutSec * 1000, maxBuffer: 16 * 1024 * 1024 });
+        await shell(c.run, { cwd, timeout: timeoutSec * 1000, maxBuffer: 16 * 1024 * 1024 });
         return { pass: expect === 0, detail: `exit 0 (expected ${expect})` };
       } catch (err) {
         const e = err as { code?: number | string; killed?: boolean };

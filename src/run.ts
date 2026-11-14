@@ -7,7 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { runAgent, type AgentResult, type AgentSpec } from "./agents.js";
 import { withoutRule, type Rule, type RulesSet } from "./parse.js";
-import { check, type Probe } from "./probes.js";
+import { check, shell, type Probe } from "./probes.js";
 
 const exec = promisify(execFile);
 
@@ -186,7 +186,7 @@ export async function runExperiment(o: RunOptions): Promise<RunResult> {
       const env = { ...(o.env ?? process.env), GIT_AUTHOR_NAME: "ruleproof", GIT_AUTHOR_EMAIL: "ruleproof@localhost", GIT_COMMITTER_NAME: "ruleproof", GIT_COMMITTER_EMAIL: "ruleproof@localhost" };
       for (const cmd of job.probe.setup) {
         try {
-          await exec(process.platform === "win32" ? "cmd" : "sh", process.platform === "win32" ? ["/d", "/s", "/c", cmd] : ["-c", cmd], { cwd: dir, env, timeout: 300_000, maxBuffer: 16 * 1024 * 1024 });
+          await shell(cmd, { cwd: dir, env, timeout: 300_000, maxBuffer: 16 * 1024 * 1024 });
         } catch (err) {
           throw new RunError(`setup command failed: ${cmd}: ${((err as { stderr?: string }).stderr ?? (err as Error).message).trim().slice(0, 300)}`);
         }
