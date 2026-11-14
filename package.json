@@ -1,0 +1,52 @@
+{
+  "name": "ruleproof",
+  "version": "0.1.0",
+  "description": "Prove which lines of your CLAUDE.md or AGENTS.md change agent behavior, with controlled experiments and honest statistics.",
+  "keywords": [
+    "claude code",
+    "codex",
+    "gemini cli",
+    "CLAUDE.md",
+    "AGENTS.md",
+    "agent rules",
+    "evaluation",
+    "ablation"
+  ],
+  "license": "MIT",
+  "author": "git-ishaan",
+  "type": "module",
+  "bin": {
+    "ruleproof": "dist/src/bin.js"
+  },
+  "exports": {
+    ".": "./dist/src/index.js"
+  },
+  "types": "./dist/src/index.d.ts",
+  "files": [
+    "dist/src"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/git-ishaan/ruleproof.git"
+  },
+  "homepage": "https://github.com/git-ishaan/ruleproof#readme",
+  "bugs": {
+    "url": "https://github.com/git-ishaan/ruleproof/issues"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test \"dist/test/*.test.js\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepare": "npm run build"
+  },
+  "dependencies": {
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.1",
+    "typescript": "7.0.2"
+  }
+}
