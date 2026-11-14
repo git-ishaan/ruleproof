@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ruleproof: which agent rules work</title>
+  <meta name="description" content="ruleproof proves which lines of your CLAUDE.md or AGENTS.md change what your coding agent does, with controlled experiments and honest statistics.">
+  <meta name="color-scheme" content="light dark">
+  <style>
+    :root { --bg: #ffffff; --fg: #1b1f24; --muted: #59636e; --line: #d8dee4; --code: #f4f6f8; --accent: #0b5cad; }
+    @media (prefers-color-scheme: dark) { :root { --bg: #101317; --fg: #e6edf3; --muted: #9da7b3; --line: #2d333b; --code: #171b21; --accent: #6cb6ff; } }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--fg); font: 17px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; }
+    main, header, footer { max-width: 860px; margin: 0 auto; padding: 0 20px; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding-top: 20px; padding-bottom: 20px; }
+    header a { color: inherit; }
+    nav { display: flex; gap: 18px; }
+    a { color: var(--accent); }
+    :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+    h1 { font-size: clamp(30px, 5vw, 44px); line-height: 1.15; margin: 32px 0 12px; }
+    h2 { font-size: 26px; margin: 56px 0 12px; }
+    .muted { color: var(--muted); }
+    pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    code { font-size: 0.9em; }
+    pre { background: var(--code); border: 1px solid var(--line); border-radius: 8px; padding: 16px; overflow-x: auto; font-size: 13.5px; line-height: 1.55; }
+    .install { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 20px 0; }
+    .install code { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; overflow-x: auto; max-width: 100%; white-space: nowrap; }
+    button { font: inherit; font-size: 15px; padding: 9px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--code); color: var(--fg); cursor: pointer; }
+    table { width: 100%; border-collapse: collapse; font-size: 15px; }
+    th, td { text-align: left; padding: 9px 10px 9px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+    .table-wrap { overflow-x: auto; }
+    details { border-bottom: 1px solid var(--line); padding: 10px 0; }
+    summary { cursor: pointer; font-weight: 600; }
+    footer { border-top: 1px solid var(--line); margin-top: 64px; padding-top: 20px; padding-bottom: 40px; color: var(--muted); font-size: 15px; display: flex; flex-wrap: wrap; gap: 12px 24px; justify-content: space-between; }
+  </style>
+</head>
+<body>
+  <header>
+    <a href="#top"><strong>ruleproof</strong></a>
+    <nav aria-label="Main"><a href="https://github.com/git-ishaan/ruleproof/blob/main/docs/guide.md">Guide</a><a href="https://github.com/git-ishaan/ruleproof">GitHub</a></nav>
+  </header>
+  <main id="top">
+    <h1>Which lines of your CLAUDE.md actually do something?</h1>
+    <p class="muted">ruleproof runs your coding agent with each rule and without it, several times, and tells you which rules work, which are redundant and which are ignored, with the numbers.</p>
+    <div class="install">
+      <code id="install">npx ruleproof init</code>
+      <button type="button" id="copy">Copy</button>
+      <span class="muted" id="copied" aria-live="polite"></span>
+    </div>
+    <pre aria-label="Example report">ruleproof · CLAUDE.md · 5 rules (3 tested) · claude:haiku · 5 trials per arm
+
+  ✅ Works          2   R3eb3 "Put every new function in its own file under …"   with: 5/5  without: 0/5  no rules: 0/5
+                       Re25b "After finishing a task, append a line describ…"   with: 5/5  without: 0/5  no rules: 0/5
+  🗑️ Redundant      1   R1986 "Use const and let, never var."                    with: 5/5  without: 5/5  no rules: 5/5
+
+  Rules-file cost: ≈79 tokens per turn · removing redundant rules saves ≈10
+  Low confidence: under 10 trials per arm. 95% intervals are wide; --trials 10 or more narrows them.
+  45/45 trials · 6 agent-minutes · $0.12 reported by the agent</pre>
+    <p class="muted">Real output from Claude Code (Haiku) on ruleproof's fixture repository.</p>
+
+    <h2>What it shows</h2>
+    <ul>
+      <li><strong>Works:</strong> followed with the rule, not without it.</li>
+      <li><strong>Redundant:</strong> the agent does it anyway; the rule just costs tokens.</li>
+      <li><strong>Ignored:</strong> not followed even when it's there, plus rewrites to try.</li>
+      <li><strong>The numbers:</strong> raw counts, 95% intervals, a p-value, and a low-confidence label for small samples.</li>
+    </ul>
+
+    <h2>How it works</h2>
+    <ol>
+      <li>Splits your rules file into rules, and gives each one a probe: a small task and a deterministic check.</li>
+      <li>Runs each probe with all rules, without that rule, and with none, in disposable git worktrees.</li>
+      <li>Compares the success rates and gives a verdict per rule.</li>
+    </ol>
+
+    <h2>Privacy</h2>
+    <p>Everything runs locally with your own agent and login. ruleproof sends nothing anywhere and never reads your API keys. Nothing runs before you see a cost estimate and say yes.</p>
+
+    <h2>Compared with alternatives</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Tool</th><th>Difference</th></tr></thead>
+      <tbody>
+        <tr><td>vigiles</td><td>Lints, tests and evaluates harness files. ruleproof focuses on per-rule ablation statistics, redundancy and cross-agent comparison.</td></tr>
+        <tr><td>harness-eval</td><td>Static lint rules; no experiments.</td></tr>
+        <tr><td>roast-my-agents-md</td><td>An opinion on your rules file, not a measurement.</td></tr>
+      </tbody>
+    </table></div>
+
+    <h2>Questions</h2>
+    <details><summary>How much does a run cost?</summary><p>On the fixture repository, Claude Haiku cost about $0.003 per trial. Every run shows an estimate first, and --budget stops it at a limit.</p></details>
+    <details><summary>Does it change my files?</summary><p>No. Trials run in disposable git worktrees; ruleproof writes only inside its own ruleproof/ folder.</p></details>
+    <details><summary>Which agents?</summary><p>Claude Code, Codex, Gemini CLI, or any command-line agent.</p></details>
+  </main>
+  <footer>
+    <span>MIT licensed</span>
+    <a href="https://github.com/git-ishaan/ruleproof/blob/main/docs/guide.md">Usage guide</a>
+    <a href="https://github.com/git-ishaan/ruleproof">github.com/git-ishaan/ruleproof</a>
+  </footer>
+  <script>
+    document.getElementById("copy").addEventListener("click", async () => {
+      const status = document.getElementById("copied");
+      try {
+        await navigator.clipboard.writeText(document.getElementById("install").textContent);
+        status.textContent = "Copied";
+      } catch {
+        status.textContent = "Select the command to copy it";
+      }
+    });
+  </script>
+</body>
+</html>
