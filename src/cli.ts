@@ -56,10 +56,13 @@ export interface CliIo {
 
 class UsageError extends Error {}
 
-/** Rough cost per trial when there's no history yet (measured in Phase 0 for Claude Code with Haiku and Sonnet). */
+/**
+ * Cost per trial when there's no history yet. claude:haiku is the Phase 0 measurement on the fixture repo
+ * ($0.002–0.003 and 6–9 s per trial); the others are rough guesses until your own runs refine them.
+ */
 export const DEFAULT_TRIAL: Record<string, { usd?: number; seconds: number }> = {
-  "claude:haiku": { usd: 0.03, seconds: 25 },
-  claude: { usd: 0.12, seconds: 40 },
+  "claude:haiku": { usd: 0.003, seconds: 8 },
+  claude: { usd: 0.05, seconds: 30 },
   codex: { seconds: 60 },
   gemini: { seconds: 60 },
   custom: { usd: 0, seconds: 5 },
