@@ -138,6 +138,8 @@ Rule IDs come from the rule's text, so **editing a rule gives it a new ID** and 
 
 For Claude Code, `--setting-sources project` keeps your personal `~/.claude/CLAUDE.md`, hooks and plugins out of the experiment. Without it they'd be in every arm. Codex and Gemini CLI read their own global instruction files (`~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`); move them aside while testing if you have them.
 
+Claude Code is verified with real runs (see [phase0.md](phase0.md)). The Codex and Gemini CLI adapters use the flags their `--help` documents, and their output parsing is tested against their JSON formats, but neither has had a live run yet. If one misbehaves, please open an issue with the trial log from `ruleproof/results/<run>/logs/`.
+
 When an agent's rules file has a different name from yours (testing `CLAUDE.md` on Codex), ruleproof writes the same rules to the agent's file name in each worktree.
 
 Agents run with your own login. Costs are what the agent reports. On a subscription login that number is notional rather than billed, but it still tracks usage.

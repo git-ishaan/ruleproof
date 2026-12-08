@@ -40,7 +40,7 @@ Everything runs on your machine, with your agent and your login. ruleproof sends
 | | |
 |---|---|
 | Rules files | `CLAUDE.md`, `.claude/CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, or any Markdown file; `@path` imports are followed |
-| Agents | Claude Code (`claude -p`), Codex (`codex exec`), Gemini CLI, or any headless CLI via `--agent-cmd` |
+| Agents | Claude Code (`claude -p`), Codex (`codex exec`), Gemini CLI, or any headless CLI via `--agent-cmd`. Codex and Gemini haven't had a live run yet ([details](docs/guide.md#6-agents)) |
 | Platforms | macOS, Linux, Windows; Node.js 22.18+ and git |
 
 ## Configuration

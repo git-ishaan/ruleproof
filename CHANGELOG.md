@@ -4,6 +4,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-08
+
 ### Added
 
 - `ruleproof init`: splits a rules file (headings, nested bullets, numbered items, paragraphs, `@path` imports) into rules with stable IDs, and writes a probe skeleton per rule. Runs nothing.
