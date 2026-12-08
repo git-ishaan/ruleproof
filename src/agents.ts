@@ -1,5 +1,5 @@
 /** Headless agent adapters: run a task in a directory, report what it cost. */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 
 export interface AgentSpec {
   /** claude, codex, gemini, or custom. */
@@ -21,6 +21,8 @@ export interface AgentResult {
   /** Notional API cost reported by the agent, when it reports one. */
   costUsd?: number;
   tokens?: number;
+  /** The model(s) the agent reported using, comma-separated. */
+  model?: string;
   output: string;
 }
 
@@ -61,8 +63,18 @@ export function agentCommand(a: AgentSpec, task: string): { bin: string; args: s
   }
 }
 
-/** Cost and tokens from an agent's JSON output, when it prints any. */
-export function usage(output: string): { costUsd?: number; tokens?: number; isError?: boolean } {
+/** The agent CLI's version, for the cache (SF1) and model-change checks (SF5); custom agents are known by their command. */
+export function agentVersion(a: AgentSpec, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (a.kind === "custom") return `custom: ${a.command}`;
+  try {
+    return execFileSync(a.kind, ["--version"], { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "ignore"], env }).trim().split("\n")[0] || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Cost, tokens and model from an agent's JSON output, when it prints any. */
+export function usage(output: string): { costUsd?: number; tokens?: number; model?: string; isError?: boolean } {
   const objects: Record<string, unknown>[] = [];
   for (const line of output.split("\n")) {
     const t = line.trim();
@@ -74,8 +86,10 @@ export function usage(output: string): { costUsd?: number; tokens?: number; isEr
     }
   }
   if (!objects.length) {
+    // One pretty-printed object (Gemini CLI), possibly after log lines on stderr.
+    const start = output.search(/^\{\s*$/m);
     try {
-      objects.push(JSON.parse(output) as Record<string, unknown>);
+      objects.push(JSON.parse(start >= 0 ? output.slice(start, output.lastIndexOf("}") + 1) : output) as Record<string, unknown>);
     } catch {
       return {};
     }
@@ -83,8 +97,16 @@ export function usage(output: string): { costUsd?: number; tokens?: number; isEr
   let costUsd: number | undefined;
   let tokens: number | undefined;
   let isError = false;
+  const models = new Set<string>();
   for (const o of objects) {
-    if (o.is_error === true) isError = true;
+    if (o.is_error === true || (o.error && typeof o.error === "object")) isError = true;
+    // Claude Code: modelUsage per model. Gemini CLI: stats.models per model, with tokens.total.
+    for (const m of Object.keys((o.modelUsage as object | undefined) ?? {})) models.add(m);
+    const gm = (o.stats as { models?: Record<string, { tokens?: { total?: number } }> } | undefined)?.models;
+    for (const [m, v] of Object.entries(gm ?? {})) {
+      models.add(m);
+      if (typeof v.tokens?.total === "number") tokens = (tokens ?? 0) + v.tokens.total;
+    }
     if (typeof o.total_cost_usd === "number") costUsd = (costUsd ?? 0) + o.total_cost_usd;
     const u = (o.usage ?? (o as { stats?: { usage?: unknown } }).stats?.usage) as Record<string, unknown> | undefined;
     if (u && typeof u === "object") {
@@ -92,7 +114,7 @@ export function usage(output: string): { costUsd?: number; tokens?: number; isEr
       if (sum) tokens = (tokens ?? 0) + sum;
     }
   }
-  return { ...(costUsd !== undefined ? { costUsd } : {}), ...(tokens !== undefined ? { tokens } : {}), ...(isError ? { isError } : {}) };
+  return { ...(costUsd !== undefined ? { costUsd } : {}), ...(tokens !== undefined ? { tokens } : {}), ...(models.size ? { model: [...models].join(",") } : {}), ...(isError ? { isError } : {}) };
 }
 
 /** Runs the agent in `cwd` with a timeout; never throws for agent failures. */

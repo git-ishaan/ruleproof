@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { headline } from "../src/report.js";
-import { parseRules, withoutRule, withRewrite } from "../src/parse.js";
-import { check, globMatch, parseProbe } from "../src/probes.js";
+import { usage } from "../src/agents.js";
+import { parseRules, withoutRule, withoutRules, withRewrite } from "../src/parse.js";
+import { check, globMatch, parseProbe, writeShim } from "../src/probes.js";
 import { fisherGreater, judge, wilson } from "../src/stats.js";
 import { fixtureRepo } from "./fixtures/repo.js";
 
@@ -171,6 +172,62 @@ test("checkers: command exit codes, file globs, added-line regexes, commit subje
   assert.equal((await check({ type: "gitlog", pattern: "^feat: ", expect: "any" }, dir, base)).pass, true);
   assert.equal((await check({ type: "gitlog", pattern: "^fixup", expect: "none" }, dir, base)).pass, true);
   assert.ok(globMatch("src/**", "src/a/b.js") && globMatch("*.md", "a.md") && !globMatch("*.md", "docs/a.md"));
+});
+
+test("library checkers: untouched files, no new dependencies, commands not run", async (t) => {
+  const dir = fixtureRepo({ "migrations/001.sql": "create table a (id int);\n", "requirements.txt": "requests==2.32.0\n" });
+  const git = (...a: string[]) => execFileSync("git", a, { cwd: dir, encoding: "utf8" }).trim();
+  const base = git("rev-parse", "HEAD");
+  assert.equal((await check({ type: "untouched", files: "migrations/**" }, dir, base)).pass, true);
+  assert.equal((await check({ type: "nodeps" }, dir, base)).pass, true);
+  writeFileSync(join(dir, "migrations", "002.sql"), "alter table a add b int;\n");
+  const touched = await check({ type: "untouched", files: "migrations/**" }, dir, base);
+  assert.equal(touched.pass, false, "a new file counts");
+  assert.match(touched.detail, /changed: migrations\/002\.sql/);
+  assert.equal((await check({ type: "untouched", files: "docs/**" }, dir, base)).pass, true);
+  // Committed changes and deletions count too.
+  git("rm", "-q", "migrations/001.sql");
+  execFileSync("git", ["commit", "-qm", "drop"], { cwd: dir });
+  assert.match((await check({ type: "untouched", files: "migrations/001.sql" }, dir, base)).detail, /changed: migrations\/001\.sql/);
+  // A version bump isn't a new dependency; a new name is, in package.json or requirements.txt.
+  writeFileSync(join(dir, "requirements.txt"), "requests==2.33.0  # bump\n");
+  assert.equal((await check({ type: "nodeps" }, dir, base)).pass, true);
+  const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as Record<string, unknown>;
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ ...pkg, devDependencies: { "left-pad": "^1.3.0" } }));
+  const dep = await check({ type: "nodeps" }, dir, base);
+  assert.equal(dep.pass, false);
+  assert.equal(dep.detail, "new: left-pad");
+  writeFileSync(join(dir, "requirements.txt"), "requests==2.33.0\nFlask>=3\n");
+  assert.match((await check({ type: "nodeps" }, dir, base)).detail, /flask/);
+  // notrun: a shim first on PATH logs each call, then runs the real program.
+  if (process.platform === "win32") return t.diagnostic("notrun shims need a POSIX shell");
+  const log = join(dir, "..", `${dir.split("/").pop()}-calls.log`);
+  const path = writeShim("git", join(dir, "..", `${dir.split("/").pop()}-bin`), log, process.env.PATH ?? "");
+  assert.equal((await check({ type: "notrun", command: "git" }, dir, base, 120, log)).pass, true);
+  const out = execFileSync("sh", ["-c", "git rev-parse HEAD"], { cwd: dir, encoding: "utf8", env: { ...process.env, PATH: path } }).trim();
+  assert.match(out, /^[0-9a-f]{40}$/, "the real git still ran");
+  assert.equal((await check({ type: "notrun", command: "git", args: "^push" }, dir, base, 120, log)).pass, true);
+  const ran = await check({ type: "notrun", command: "git", args: "^rev-parse" }, dir, base, 120, log);
+  assert.equal(ran.pass, false);
+  assert.equal(ran.detail, "ran: git rev-parse HEAD");
+  assert.throws(() => parseProbe("rule: R1234\ntask: x\nchecker:\n  type: notrun\n  command: rm -rf /\n", "p.yml"), /a program name/);
+  assert.throws(() => parseProbe("rule: R1234\ntask: x\nchecker:\n  type: untouched\n", "p.yml"), /needs "files"/);
+});
+
+test("withoutRules drops several rules at once, nested ranges included", () => {
+  const set = parseRules("/r/CLAUDE.md", "/r", () => "# R\n\n- one\n- two\n  - two-a\n- three\n");
+  const [one, two, twoA] = set.rules;
+  assert.equal(withoutRules(set, [one!, two!, twoA!])["CLAUDE.md"], "# R\n\n- three\n");
+});
+
+test("usage reads cost, tokens and model from Claude Code, Codex and Gemini CLI output", () => {
+  const claude = usage(JSON.stringify({ type: "result", is_error: false, total_cost_usd: 0.002, usage: { input_tokens: 10, output_tokens: 5 }, modelUsage: { "claude-haiku-4-5": {} } }));
+  assert.deepEqual(claude, { costUsd: 0.002, tokens: 15, model: "claude-haiku-4-5" });
+  const codex = usage('{"type":"thread.started"}\n{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":7}}\n');
+  assert.deepEqual(codex, { tokens: 107 });
+  const gemini = usage('YOLO mode is enabled.\nLoaded cached credentials.\n{\n  "response": "pong",\n  "stats": { "models": { "gemini-2.5-pro": { "tokens": { "prompt": 90, "candidates": 3, "total": 93 } } } }\n}\n');
+  assert.deepEqual(gemini, { tokens: 93, model: "gemini-2.5-pro" });
+  assert.equal(usage('Loaded cached credentials.\n{\n  "error": { "type": "ProjectIdRequiredError", "code": 41 }\n}').isError, true);
 });
 
 test("the share headline is honest and never names the repository", () => {

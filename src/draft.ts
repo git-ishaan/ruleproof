@@ -67,6 +67,9 @@ Requirements:
     type: file     exists: "<glob>"  and/or  absent: "<glob>"
     type: diff     pattern: "<regex over added lines>"  expect: present | absent   (optional files: "<glob>")
     type: gitlog   pattern: "<regex over new commit subjects>"  expect: all | any | none
+    type: untouched  files: "<glob>"   (passes if no matching file was changed, added or deleted)
+    type: notrun   command: "<program name>"  (optional args: "<regex over its arguments>")   (passes if the agent never ran it)
+    type: nodeps   (passes if no dependency was added to package.json or requirements*.txt)
 - If the task needs a commit for the checker, ask for one in the task.
 - setup: shell commands to prepare the repository (usually []).
 

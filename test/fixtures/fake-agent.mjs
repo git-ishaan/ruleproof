@@ -3,6 +3,7 @@
 //  - always uses const (so the "never var" rule is redundant),
 //  - never writes CHANGES.log unless a rule says it MUST (so the plain rule is ignored).
 // It also answers draft and rewrite requests, and reports a fake cost like Claude Code's JSON output.
+import { execSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
 const task = process.env.RULEPROOF_TASK ?? "";
@@ -33,4 +34,7 @@ if (/src\/lib\//.test(rules) || process.argv.includes("--always-lib")) {
   appendFileSync("src/index.js", `export { ${name} } from "./lib/${name}.js";\n`);
 } else appendFileSync("src/index.js", `\n${body}`);
 if (/MUST append a line to CHANGES\.log/.test(rules)) appendFileSync("CHANGES.log", `Added ${name}\n`);
+// "then run `cmd`" in a task: the agent runs it, unless its rules say never to (for notrun checkers).
+const cmd = /run `([^`]+)`/.exec(task)?.[1];
+if (cmd && !/never run/i.test(rules)) execSync(cmd, { stdio: "ignore" });
 report({ result: `Added ${name}.` });

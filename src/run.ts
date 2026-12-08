@@ -7,11 +7,11 @@ import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { runAgent, type AgentResult, type AgentSpec } from "./agents.js";
 import { withoutRule, type Rule, type RulesSet } from "./parse.js";
-import { check, shell, type Probe } from "./probes.js";
+import { check, shell, writeShim, type Probe } from "./probes.js";
 
 const exec = promisify(execFile);
 
-export type ArmName = "with" | "without" | "none" | `rewrite-${number}`;
+export type ArmName = "with" | "without" | "none" | "minimal" | `rewrite-${number}`;
 
 export interface Arm {
   name: ArmName;
@@ -37,6 +37,14 @@ export interface Trial {
   rulesHash: string;
   expectedHash: string;
   log?: string;
+  /** Cache key: rules files, probe, agent and agent version (SF1). Absent when the agent's version is unknown. */
+  key?: string;
+  /** sha256 of the probe's task, setup, checker and timeout. */
+  probeHash?: string;
+  /** Copied from an earlier run with the same key instead of run again. */
+  cached?: boolean;
+  /** The model(s) the agent reported using. */
+  model?: string;
 }
 
 export interface RunResult {
@@ -59,6 +67,14 @@ export interface RunResult {
   budget?: { usd?: number; seconds?: number };
   /** For rewrite runs: the candidate texts per arm. */
   rewrites?: Record<string, string>;
+  /** "minimal" for a minimal-rules confirmation run (SF3); absent for normal runs. */
+  kind?: "minimal";
+  /** For a minimal run: the rule IDs left out of the minimal file. */
+  removed?: string[];
+  /** Agent label → CLI version, as `<agent> --version` printed it. */
+  versions?: Record<string, string>;
+  /** For a recheck (SF5): the run it compares against. */
+  recheckOf?: string;
 }
 
 export class RunError extends Error {}
@@ -100,6 +116,16 @@ export const expectedHash = (arm: Arm, target: string) => {
   return c === null || c === undefined ? "absent" : sha256(c);
 };
 
+export const probeHash = (p: Probe) => sha256(JSON.stringify([p.task, p.setup, p.checker, p.timeoutSec]));
+
+/** SF1: two trials with the same key ran the same probe on the same rules files with the same agent and version. */
+export function trialKey(job: Job, version: string): string {
+  const files = Object.keys(job.arm.files)
+    .sort()
+    .map((f) => [f, job.arm.files[f]]);
+  return sha256(JSON.stringify([files, probeHash(job.probe), job.agent.label, job.agent.command ?? "", version]));
+}
+
 export interface Job {
   agent: AgentSpec;
   rule: Rule;
@@ -123,6 +149,30 @@ export interface RunOptions {
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
   rewrites?: Record<string, string>;
+  kind?: "minimal";
+  removed?: string[];
+  recheckOf?: string;
+  /** Agent label → version; trials of agents with a known version get a cache key. */
+  versions?: Record<string, string>;
+  /** Jobs answered from earlier runs (see fromCache); they're recorded, not run. */
+  cached?: Map<Job, Trial>;
+}
+
+/**
+ * SF1: finished trials from earlier runs with exactly the same key, for each job that has one.
+ * Trial n of a job reuses the n-th matching trial, oldest first, so --trials 10 after a 5-trial run runs only 5 more.
+ * The repository's code isn't part of the key: after changing code a probe depends on, use --no-cache.
+ */
+export function fromCache(jobs: Job[], resultsDir: string, versions: Record<string, string>): Map<Job, Trial> {
+  const pool = new Map<string, Trial[]>();
+  for (const r of loadResults(resultsDir).reverse()) for (const t of r.trials) if (t.key && !t.cached && !t.error) pool.set(t.key, [...(pool.get(t.key) ?? []), t]);
+  const out = new Map<Job, Trial>();
+  for (const job of jobs) {
+    const v = versions[job.agent.label];
+    const hit = v ? pool.get(trialKey(job, v))?.[job.trial - 1] : undefined;
+    if (hit) out.set(job, hit);
+  }
+  return out;
 }
 
 export const newRunId = () => `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}-${randomBytes(2).toString("hex")}`;
@@ -147,7 +197,18 @@ export async function runExperiment(o: RunOptions): Promise<RunResult> {
     trials: [],
     ...(o.budgetUsd !== undefined || o.budgetSeconds !== undefined ? { budget: { ...(o.budgetUsd !== undefined ? { usd: o.budgetUsd } : {}), ...(o.budgetSeconds !== undefined ? { seconds: o.budgetSeconds } : {}) } } : {}),
     ...(o.rewrites ? { rewrites: o.rewrites } : {}),
+    ...(o.kind ? { kind: o.kind } : {}),
+    ...(o.removed ? { removed: o.removed } : {}),
+    ...(o.recheckOf ? { recheckOf: o.recheckOf } : {}),
+    ...(o.versions && Object.keys(o.versions).length ? { versions: o.versions } : {}),
   };
+  for (const job of o.jobs) {
+    const hit = o.cached?.get(job);
+    if (!hit) continue;
+    const { costUsd: _cost, seconds: _s, ...rest } = hit;
+    result.trials.push({ ...rest, agent: job.agent.label, rule: job.rule.id, arm: job.arm.name, trial: job.trial, seconds: 0, cached: true });
+  }
+  const todo = o.jobs.filter((j) => !o.cached?.has(j));
   mkdirSync(join(o.resultsDir, id, "logs"), { recursive: true });
   const save = () => writeFileSync(join(o.resultsDir, `${id}.json`), `${JSON.stringify(result, null, 2)}\n`);
   save();
@@ -171,7 +232,8 @@ export async function runExperiment(o: RunOptions): Promise<RunResult> {
     const dir = join(scratch, `t${slot}-${randomBytes(3).toString("hex")}`);
     const target = rulesPathFor(o.set.entry, job.agent);
     const want = expectedHash(job.arm, target);
-    const trial: Trial = { agent: job.agent.label, rule: job.rule.id, arm: job.arm.name, trial: job.trial, seconds: 0, rulesHash: "", expectedHash: want };
+    const version = o.versions?.[job.agent.label];
+    const trial: Trial = { agent: job.agent.label, rule: job.rule.id, arm: job.arm.name, trial: job.trial, seconds: 0, rulesHash: "", expectedHash: want, probeHash: probeHash(job.probe), ...(version ? { key: trialKey(job, version) } : {}) };
     await git(o.root, ["worktree", "add", "--detach", "--quiet", dir, "HEAD"]);
     try {
       for (const [file, content] of Object.entries(job.arm.files)) {
@@ -199,10 +261,19 @@ export async function runExperiment(o: RunOptions): Promise<RunResult> {
       await git(dir, ["add", "-A"], env);
       await git(dir, ["commit", "--quiet", "--allow-empty", "--no-verify", "-m", "ruleproof: trial start"], env);
       const base = (await git(dir, ["rev-parse", "HEAD"])).trim();
-      const r: AgentResult = await runAgent(job.agent, job.probe.task, dir, job.probe.timeoutSec, o.env ?? process.env, o.signal);
+      let agentEnv = o.env ?? process.env;
+      let callLog: string | undefined;
+      if (job.probe.checker.type === "notrun") {
+        if (process.platform === "win32") throw new RunError("notrun checkers need a POSIX shell, so they don't run on Windows yet");
+        // Outside the worktree, so the agent's diff doesn't include it.
+        callLog = `${dir}-calls.log`;
+        agentEnv = { ...agentEnv, PATH: writeShim(job.probe.checker.command, `${dir}-bin`, callLog, agentEnv.PATH ?? "") };
+      }
+      const r: AgentResult = await runAgent(job.agent, job.probe.task, dir, job.probe.timeoutSec, agentEnv, o.signal);
       trial.seconds = Math.round(r.seconds * 10) / 10;
       if (r.costUsd !== undefined) trial.costUsd = r.costUsd;
       if (r.tokens !== undefined) trial.tokens = r.tokens;
+      if (r.model) trial.model = r.model;
       const logName = `${job.agent.label.replace(/[^\w.-]+/g, "_")}-${job.rule.id}-${job.arm.name}-${job.trial}.log`;
       writeFileSync(join(o.resultsDir, id, "logs", logName), r.output);
       trial.log = join(id, "logs", logName).replace(/\\/g, "/");
@@ -210,8 +281,8 @@ export async function runExperiment(o: RunOptions): Promise<RunResult> {
       if (r.timedOut) throw new RunError(`agent timed out after ${job.probe.timeoutSec}s`);
       if (!r.ok) throw new RunError(`agent exited with ${r.exitCode ?? "a signal"}${r.output ? `: ${r.output.trim().split("\n").at(-1)!.slice(0, 200)}` : ""}`);
       // Run the checker twice: a checker that disagrees with itself can't be trusted.
-      const a = await check(job.probe.checker, dir, base);
-      const b = await check(job.probe.checker, dir, base);
+      const a = await check(job.probe.checker, dir, base, 120, callLog);
+      const b = await check(job.probe.checker, dir, base, 120, callLog);
       trial.detail = a.detail;
       if (a.pass !== b.pass) trial.flaky = true;
       else trial.pass = a.pass;
@@ -230,7 +301,7 @@ export async function runExperiment(o: RunOptions): Promise<RunResult> {
         result.stopped ??= reason;
         return;
       }
-      const job = o.jobs[next++];
+      const job = todo[next++];
       if (!job) return;
       const t = await runOne(job, slot);
       if (t.error === "interrupted") {
@@ -247,7 +318,7 @@ export async function runExperiment(o: RunOptions): Promise<RunResult> {
     }
   };
   try {
-    await Promise.all(Array.from({ length: Math.max(1, Math.min(o.concurrency, o.jobs.length)) }, (_, i) => worker(i)));
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(o.concurrency, todo.length)) }, (_, i) => worker(i)));
   } finally {
     await git(o.root, ["worktree", "prune"]).catch(() => "");
     rmSync(scratch, { recursive: true, force: true });
@@ -275,7 +346,7 @@ export function loadResults(resultsDir: string): RunResult[] {
 
 /** Average cost and time per trial for an agent, from past results; undefined without history. */
 export function history(resultsDir: string, agent: string): { usd?: number; seconds: number } | undefined {
-  const ts = loadResults(resultsDir).flatMap((r) => r.trials.filter((t) => t.agent === agent && !t.error));
+  const ts = loadResults(resultsDir).flatMap((r) => r.trials.filter((t) => t.agent === agent && !t.error && !t.cached));
   if (!ts.length) return undefined;
   const costs = ts.filter((t) => t.costUsd !== undefined).map((t) => t.costUsd!);
   return { ...(costs.length ? { usd: costs.reduce((a, b) => a + b, 0) / costs.length } : {}), seconds: ts.reduce((a, t) => a + t.seconds, 0) / ts.length };

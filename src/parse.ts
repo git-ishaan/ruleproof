@@ -202,6 +202,16 @@ export function withoutRule(set: RulesSet, rule: Rule): Record<string, string> {
   return { ...set.files, [rule.file]: lines.join("\n") };
 }
 
+/** The rules files with several rules removed (SF3); overlapping ranges, like a parent and its nested items, are fine. */
+export function withoutRules(set: RulesSet, rules: Rule[]): Record<string, string> {
+  const drop = new Map<string, Set<number>>();
+  for (const r of rules) {
+    const lines = drop.get(r.file) ?? drop.set(r.file, new Set()).get(r.file)!;
+    for (let i = r.start; i <= r.end; i++) lines.add(i);
+  }
+  return Object.fromEntries(Object.entries(set.files).map(([f, c]) => [f, drop.has(f) ? c.split("\n").filter((_, i) => !drop.get(f)!.has(i)).join("\n") : c]));
+}
+
 /** The rules files with one rule's text replaced (for testing rewrites). Nested items are kept. */
 export function withRewrite(set: RulesSet, rule: Rule, text: string): Record<string, string> {
   const lines = set.files[rule.file]!.split("\n");

@@ -2,13 +2,13 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { AgentError, parseAgent, type AgentSpec } from "./agents.js";
+import { AgentError, agentVersion, parseAgent, type AgentSpec } from "./agents.js";
 import { ask, draftFile, draftPrompt, parseRewrites, probeFromAnswer, rewritePrompt } from "./draft.js";
-import { findRulesFile, ParseError, parseRules, withRewrite, type Rule, type RulesSet } from "./parse.js";
+import { estimateTokens, findRulesFile, ParseError, parseRules, withoutRules, withRewrite, type Rule, type RulesSet } from "./parse.js";
 import { loadProbes, PROBE_DIR, ProbeError, skeleton, writeProbe, type Probe } from "./probes.js";
-import { renderCard, renderHtml, renderJson, renderText, summarize } from "./report.js";
-import { armsFor, history, loadResults, runExperiment, RunError, type Arm, type Job, type RunResult } from "./run.js";
-import { VERDICTS, wilson } from "./stats.js";
+import { renderCard, renderHtml, renderJson, renderText, summarize, type RuleVerdict } from "./report.js";
+import { armsFor, expectedHash, fromCache, history, loadResults, probeHash, rulesPathFor, runExperiment, RunError, type Arm, type Job, type RunResult, type Trial } from "./run.js";
+import { fisherGreater, VERDICTS, wilson } from "./stats.js";
 
 export const VERSION: string = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version;
 
@@ -21,6 +21,8 @@ Usage
   ruleproof run                  run the approved probes: with each rule, without it, and with no rules
   ruleproof report [run-id]      show a past run again (default: the latest)
   ruleproof rewrite <id>         for an ignored rule, draft rewrites and test them
+  ruleproof minimal [run-id]     write a rules file without the redundant and ignored rules, then confirm behavior holds
+  ruleproof recheck              after the agent's version changed, rerun a sample of probes and report verdicts that moved
 
 Options
   --agent <a,b>                  claude (default), codex, gemini; with a model: claude:haiku
@@ -32,7 +34,9 @@ Options
   --jobs <n>                     trials at once (default 1)
   --no-baseline                  skip the no-rules arm (a third cheaper)
   --count <n>                    with rewrite: how many rewrites (default 3)
-  --force                        with init/draft: overwrite existing probe files
+  --sample <n>                   with recheck: how many rules (default 5)
+  --no-cache                     run every trial, even ones an earlier run already did with the same rules, probe and agent version
+  --force                        with init/draft: overwrite existing probe files; with recheck: recheck even if the version didn't change
   -y, --yes                      don't ask before spending; with run, needs --budget
   --json                         machine-readable output
   --quiet                        only errors and the final verdict counts
@@ -104,6 +108,8 @@ export async function main(argv: string[], io: CliIo): Promise<number> {
         jobs: { type: "string" },
         "no-baseline": { type: "boolean", default: false },
         count: { type: "string" },
+        sample: { type: "string" },
+        "no-cache": { type: "boolean", default: false },
         force: { type: "boolean", default: false },
         yes: { type: "boolean", short: "y", default: false },
         json: { type: "boolean", default: false },
@@ -224,19 +230,155 @@ export async function main(argv: string[], io: CliIo): Promise<number> {
       const all = loadResults(resultsDir);
       const r = rest[0] ? all.find((x) => x.id === rest[0]) : all[0];
       if (!r) throw new UsageError(rest[0] ? `No run "${rest[0]}" in ruleproof/results.` : "No runs yet. Start one with ruleproof run.");
+      if (r.kind === "minimal") return finishMinimal(r, io, v);
       return finish(r, io, v, style, resultsDir);
     }
 
-    if (command === "run" || command === "rewrite") {
+    if (command === "run" || command === "rewrite" || command === "minimal" || command === "recheck") {
       const set = loadSet(savedEntry());
-      const trials = posInt(v.trials, "trials", 5, 100);
       const jobsN = posInt(v.jobs, "jobs", 1, 16);
       const budget = v.budget ? parseBudget(v.budget) : undefined;
+      // Runs that produced with/without verdicts (not rewrites or minimal-file confirmations), newest first.
+      const verdictRuns = () => loadResults(resultsDir).filter((r) => !r.rewrites && !r.kind);
+      // minimal and recheck work from an earlier run: without --agent, they use that run's agent.
+      const agentOf = (r: RunResult): AgentSpec => (v.agent || cmds.length ? agents[0]! : parseAgent(r.agents[0]!));
+      let base: RunResult | undefined;
+      if (command === "minimal") {
+        base = rest[0] ? verdictRuns().find((x) => x.id === rest[0]) : verdictRuns()[0];
+        if (!base) throw new UsageError(rest[0] ? `No run "${rest[0]}" with verdicts in ruleproof/results.` : "No runs yet. minimal works from a run's verdicts: start with ruleproof run.");
+        agents.splice(0, agents.length, agentOf(base));
+      }
+      if (command === "recheck") {
+        if (agents.length > 1) throw new UsageError("recheck takes one agent at a time.");
+        const latest = v.agent || cmds.length ? undefined : verdictRuns().find((r) => r.versions);
+        if (latest) agents.splice(0, agents.length, agentOf(latest));
+        const label = agents[0]!.label;
+        base = verdictRuns().find((r) => r.agents.includes(label) && r.versions?.[label]);
+      }
+      const versions: Record<string, string> = {};
+      for (const a of agents) {
+        const ver = agentVersion(a, io.env);
+        if (ver) versions[a.label] = ver;
+      }
+      // The last verdict run of an agent with a recorded version: what recheck compares against.
+      const lastRun = (label: string) => verdictRuns().find((r) => r.agents.includes(label) && r.versions?.[label]);
+      const cacheFor = (jobs: Job[]) => (v["no-cache"] ? new Map<Job, Trial>() : fromCache(jobs, resultsDir, versions));
+      const estimate = (jobs: Job[], cached: Map<Job, Trial>) => {
+        const est = agents.map((a) => ({ n: jobs.filter((j) => j.agent === a && !cached.has(j)).length, per: history(resultsDir, a.label), def: DEFAULT_TRIAL[a.label] ?? DEFAULT_TRIAL[a.kind]! }));
+        const usd = est.every((e) => (e.per ?? e.def).usd !== undefined) ? est.reduce((s, e) => s + (e.per ?? e.def).usd! * e.n, 0) : undefined;
+        const mins = est.reduce((s, e) => s + ((e.per ?? e.def).seconds * e.n) / 60, 0) / jobsN;
+        if (cached.size) say(`  Cache: ${cached.size} of ${jobs.length} trials already ran with the same rules files, probe and agent version; they're reused (--no-cache runs them again)`);
+        if (est.every((e) => !e.n)) return say("  Estimate: nothing to run, every trial is cached");
+        say(`  Estimate: ${usd !== undefined ? `≈$${usd.toFixed(2)}, ` : ""}≈${Math.max(1, Math.round(mins))} min${est.some((e) => e.per) ? " (from your previous runs)" : " (rough default; your runs will refine it)"}${usd === undefined ? "; this agent doesn't report cost, so a dollar budget can't be enforced" : ""}`);
+      };
       const loaded = loadProbes(root);
       for (const p of loaded.filter((x) => x.error)) io.stderr(`warning: ${p.error}`);
       const byRule = new Map(loaded.filter((p) => p.probe).map((p) => [p.probe!.rule, p.probe!]));
       const stale = [...byRule.keys()].filter((id) => !set.rules.some((r) => r.id === id));
       if (stale.length) io.stderr(`warning: ${stale.length} probe${stale.length === 1 ? "" : "s"} for rules that no longer exist (the rule text changed, so its ID did): ${stale.join(", ")}. Run ruleproof init to add probes for the new IDs.`);
+      const trials = posInt(v.trials, "trials", base?.trialsPerArm ?? 5, 100);
+      if (command === "run" || command === "rewrite")
+        for (const a of agents) {
+          const prev = lastRun(a.label);
+          const now = versions[a.label];
+          if (prev && now && prev.versions![a.label] !== now) say(`  ${a.label} is now ${now}; the last run used ${prev.versions![a.label]}. Trials from the old version aren't reused. ruleproof recheck compares a sample of verdicts.`);
+        }
+
+      if (command === "recheck") {
+        const agent = agents[0]!;
+        const now = versions[agent.label];
+        if (!now) throw new UsageError(`Couldn't read ${agent.label}'s version (${agent.kind} --version), so there's nothing to compare.`);
+        const prev = base;
+        if (!prev) throw new UsageError(`No earlier run of ${agent.label} with a recorded version. recheck compares against one: start with ruleproof run.`);
+        const then = prev.versions![agent.label]!;
+        if (then === now && !v.force) return say(`${agent.label} is still ${now}, as in the last run (${prev.id}). Nothing to recheck (--force rechecks anyway).`), 0;
+        const n = posInt(v.sample, "sample", 5, 100);
+        // Decisive verdicts first: they're the ones a model change can visibly move.
+        const order = ["works", "ignored", "redundant", "inconsistent", "inconclusive"];
+        const old = summarize(prev)
+          .verdicts.filter((x) => x.agent === agent.label)
+          .sort((a, b) => order.indexOf(a.verdict) - order.indexOf(b.verdict));
+        const sample: { rule: Rule; probe: Probe; old: RuleVerdict }[] = [];
+        const skipped: string[] = [];
+        for (const x of old) {
+          if (sample.length >= n) break;
+          const rule = set.rules.find((r) => r.id === x.rule);
+          const probe = byRule.get(x.rule);
+          const used = prev.trials.find((t) => t.rule === x.rule && t.probeHash)?.probeHash;
+          if (!rule || !probe?.approved || (used && used !== probeHash(probe))) skipped.push(x.rule);
+          else sample.push({ rule, probe, old: x });
+        }
+        if (!sample.length) throw new UsageError(`None of the rules in ${prev.id} can be rechecked: their rule text or probe changed since (${skipped.join(", ")}).`);
+        const jobs: Job[] = [];
+        for (let t = 1; t <= trials; t++) for (const { rule, probe } of sample) for (const arm of armsFor(set, rule, agent, false)) jobs.push({ agent, rule, probe, arm, trial: t });
+        // Same version (with --force): run everything again, or the cache would answer every trial.
+        const cached = then === now ? new Map<Job, Trial>() : cacheFor(jobs);
+        say(`ruleproof recheck${dot}${agent.label}: ${then} → ${now}${dot}last run ${prev.id}`);
+        say(`\n  Plan: ${sample.length} rule${sample.length === 1 ? "" : "s"} (${sample.map((x) => x.rule.id).join(", ")}) × 2 arms × ${trials} trials = ${jobs.length} trials${skipped.length ? `; skipped ${skipped.length} whose rule or probe changed` : ""}`);
+        const prevWith = prev.trials.find((t) => t.arm === "with" && t.agent === agent.label);
+        if (prevWith && prevWith.expectedHash !== expectedHash(armsFor(set, sample[0]!.rule, agent, false)[0]!, rulesPathFor(set.entry, agent)))
+          say("  Note: the rules file changed since that run too, so a moved verdict may come from that rather than the agent.");
+        estimate(jobs, cached);
+        if (!(await approve(io, v.yes, budget))) return say("Nothing ran."), 0;
+        const result = await execute(jobs, { set, trials, baseline: false, budget, jobsN, root, resultsDir, io, say, versions, cached, recheckOf: prev.id });
+        const after = summarize(result).verdicts;
+        const rows = sample.map(({ rule, old: o }) => {
+          const nw = after.find((x) => x.rule === rule.id);
+          return { rule: rule.id, text: rule.text, before: o.verdict, after: nw?.verdict ?? "inconclusive", beforeCounts: [o.with, o.without], afterCounts: nw ? [nw.with, nw.without] : [], moved: Boolean(nw && nw.verdict !== o.verdict && nw.verdict !== "inconclusive") };
+        });
+        if (v.json) io.stdout(JSON.stringify({ run: result.id, previous: prev.id, agent: agent.label, from: then, to: now, stopped: result.stopped ?? null, rules: rows }, null, 2));
+        else {
+          const fr = (c: { pass: number; n: number }[]) => (c.length ? `${c[0]!.pass}/${c[0]!.n} vs ${c[1]!.pass}/${c[1]!.n}` : "no trials");
+          io.stdout("");
+          for (const x of rows) io.stdout(`  ${x.rule.padEnd(8)} ${`${x.before} (${fr(x.beforeCounts)})`.padEnd(28)} → ${`${x.after} (${fr(x.afterCounts)})`.padEnd(28)} ${x.moved ? "MOVED" : x.after !== x.before ? "now inconclusive" : "same"}`);
+          const moved = rows.filter((x) => x.moved).length;
+          const when = then === now ? `on a rerun of ${now}` : `after the update to ${now}`;
+          io.stdout(`\n  ${moved ? `${moved} of ${rows.length} verdicts moved ${when}. Run ruleproof run on the rest of your rules to see the full picture.` : `No verdict moved ${when}.`}`);
+          if (result.stopped) io.stdout(`  Stopped early: ${result.stopped}.`);
+          io.stdout(`  Full report: ruleproof report ${result.id}`);
+        }
+        return rows.some((x) => x.moved) ? 1 : 0;
+      }
+
+      if (command === "minimal") {
+        const src = base!;
+        const agent = agents[0]!;
+        if (!src.agents.includes(agent.label)) throw new UsageError(`Run ${src.id} has no verdicts for ${agent.label} (it has ${src.agents.join(", ")}). Pass --agent.`);
+        const verdicts = summarize(src).verdicts.filter((x) => x.agent === agent.label);
+        const drop = verdicts.filter((x) => x.verdict === "redundant" || x.verdict === "ignored").flatMap((x) => set.rules.filter((r) => r.id === x.rule));
+        const kept = set.rules.filter((r) => !drop.includes(r));
+        // A rule that has a kept rule nested under it stays, or the kept rule would go with it.
+        const removed = drop.filter((d) => !kept.some((k) => k.file === d.file && k.start >= d.start && k.end <= d.end));
+        if (!removed.length) return say(`Nothing to remove: no rule in ${src.id} is redundant or ignored for ${agent.label}.`), 0;
+        const files = withoutRules(set, removed);
+        const outDir = join(root, "ruleproof", "minimal");
+        for (const [f, c] of Object.entries(files)) {
+          mkdirSync(join(outDir, f, ".."), { recursive: true });
+          writeFileSync(join(outDir, f), c);
+        }
+        const saved = estimateTokens(Object.values(set.files).join("\n")) - estimateTokens(Object.values(files).join("\n"));
+        const verdictOf = (id: string) => verdicts.find((x) => x.rule === id)?.verdict;
+        say(`ruleproof minimal${dot}from run ${src.id}${dot}${agent.label}\n`);
+        say(`  Removed ${removed.length} rule${removed.length === 1 ? "" : "s"}, ≈${saved.toLocaleString("en-US")} tokens per turn:`);
+        for (const r of removed) say(`    ${verdictOf(r.id)!.padEnd(10)} ${r.id.padEnd(8)} ${r.text.length > 70 ? `${r.text.slice(0, 69)}…` : r.text}`);
+        const keptUnproven = set.rules.filter((r) => !removed.includes(r) && verdictOf(r.id) !== "works").length;
+        say(`  Kept ${set.rules.length - removed.length}: ${set.rules.length - removed.length - keptUnproven} that work, ${keptUnproven} untested, inconclusive or inconsistent (no evidence they can go)`);
+        say(`  Wrote ${relative(root, join(outDir, set.entry)).replace(/\\/g, "/")}`);
+        const suite = set.rules.flatMap((rule) => (byRule.get(rule.id)?.approved ? [{ rule, probe: byRule.get(rule.id)! }] : []));
+        if (!suite.length) return say("\n  No approved probes, so the minimal file can't be confirmed."), 0;
+        const jobs: Job[] = [];
+        for (let t = 1; t <= trials; t++)
+          for (const { rule, probe } of suite) {
+            jobs.push({ agent, rule, probe, arm: armsFor(set, rule, agent, false)[0]!, trial: t });
+            jobs.push({ agent, rule, probe, arm: { name: "minimal", files: armsFor({ ...set, files }, rule, agent, false)[0]!.files }, trial: t });
+          }
+        const cached = cacheFor(jobs);
+        say(`\n  Confirm: every approved probe (${suite.length}) with the full file and with the minimal file, ${trials} trials each = ${jobs.length} trials`);
+        estimate(jobs, cached);
+        if (!(await approve(io, v.yes, budget))) return say("Not confirmed. The minimal file is written; ruleproof minimal confirms it later."), 0;
+        const result = await execute(jobs, { set, trials, baseline: false, budget, jobsN, root, resultsDir, io, say, versions, cached, kind: "minimal", removed: removed.map((r) => r.id) });
+        return finishMinimal(result, io, v);
+      }
 
       if (command === "rewrite") {
         if (rest.length !== 1) throw new UsageError("Usage: ruleproof rewrite <rule-id>");
@@ -256,7 +398,9 @@ export async function main(argv: string[], io: CliIo): Promise<number> {
         const arms: Arm[] = [...armsFor(set, rule!, agent, false), ...texts.map((t, i) => ({ name: `rewrite-${i + 1}` as const, files: armsFor({ ...set, files: withRewrite(set, rule!, t) }, rule!, agent, false)[0]!.files }))];
         const jobs: Job[] = [];
         for (let t = 1; t <= trials; t++) for (const arm of arms) jobs.push({ agent, rule: rule!, probe, arm, trial: t });
-        const result = await execute(jobs, { set, trials, baseline: false, budget, jobsN, root, resultsDir, io, say, rewrites: Object.fromEntries(texts.map((t, i) => [`rewrite-${i + 1}`, t])) });
+        const cached = cacheFor(jobs);
+        if (cached.size) say(`  ${cached.size} of ${jobs.length} trials reused from earlier runs (--no-cache runs them again)`);
+        const result = await execute(jobs, { set, trials, baseline: false, budget, jobsN, root, resultsDir, io, say, versions, cached, rewrites: Object.fromEntries(texts.map((t, i) => [`rewrite-${i + 1}`, t])) });
         return finishRewrite(result, io, v);
       }
 
@@ -277,17 +421,15 @@ export async function main(argv: string[], io: CliIo): Promise<number> {
       const baseline = !v["no-baseline"];
       const jobs: Job[] = [];
       for (let t = 1; t <= trials; t++) for (const agent of agents) for (const { rule, probe } of runnable) for (const arm of armsFor(set, rule, agent, baseline)) jobs.push({ agent, rule, probe, arm, trial: t });
-      const est = agents.map((a) => ({ a, per: history(resultsDir, a.label), def: DEFAULT_TRIAL[a.label] ?? DEFAULT_TRIAL[a.kind]! }));
-      const usd = est.every((e) => (e.per ?? e.def).usd !== undefined) ? est.reduce((s, e) => s + (e.per ?? e.def).usd! * (jobs.length / agents.length), 0) : undefined;
-      const mins = est.reduce((s, e) => s + ((e.per ?? e.def).seconds * (jobs.length / agents.length)) / 60, 0) / jobsN;
+      const cached = cacheFor(jobs);
       say(`ruleproof${dot}${set.entry}${dot}${runnable.length} of ${set.rules.length} rules have approved probes${dot}${agents.map((a) => a.label).join(", ")}`);
       if (unapproved.length || missing.length) say(`  Not run: ${unapproved.length} unapproved, ${missing.length} without a probe`);
       say(`\n  Plan: ${jobs.length} trials (${runnable.length} rules × ${baseline ? 3 : 2} arms × ${trials} trials${agents.length > 1 ? ` × ${agents.length} agents` : ""}) in disposable worktrees`);
-      say(`  Estimate: ${usd !== undefined ? `≈$${usd.toFixed(2)}, ` : ""}≈${Math.max(1, Math.round(mins))} min${est.some((e) => e.per) ? " (from your previous runs)" : " (rough default; your runs will refine it)"}${usd === undefined ? "; this agent doesn't report cost, so a dollar budget can't be enforced" : ""}`);
+      estimate(jobs, cached);
       if (budget) say(`  Budget: ${[budget.usd !== undefined ? `$${budget.usd.toFixed(2)}` : "", budget.seconds !== undefined ? `${Math.round(budget.seconds / 60)} min` : ""].filter(Boolean).join(" and ")}; stops there and reports what finished`);
       if (trials < 10) say(`  ${trials} trials per arm is low power: only large effects will show. --trials 10 gives tighter intervals.`);
       if (!(await approve(io, v.yes, budget))) return say("Nothing ran."), 0;
-      const result = await execute(jobs, { set, trials, baseline, budget, jobsN, root, resultsDir, io, say });
+      const result = await execute(jobs, { set, trials, baseline, budget, jobsN, root, resultsDir, io, say, versions, cached });
       return finish(result, io, v, style, resultsDir);
     }
     throw new UsageError(`Unknown command "${command}". Run ruleproof --help.`);
@@ -326,6 +468,11 @@ interface ExecCtx {
   io: CliIo;
   say: (s: string) => void;
   rewrites?: Record<string, string>;
+  versions: Record<string, string>;
+  cached: Map<Job, Trial>;
+  kind?: "minimal";
+  removed?: string[];
+  recheckOf?: string;
 }
 
 async function execute(jobs: Job[], c: ExecCtx): Promise<RunResult> {
@@ -343,6 +490,11 @@ async function execute(jobs: Job[], c: ExecCtx): Promise<RunResult> {
     ...(c.io.signal ? { signal: c.io.signal } : {}),
     env: c.io.env,
     ...(c.rewrites ? { rewrites: c.rewrites } : {}),
+    ...(c.kind ? { kind: c.kind } : {}),
+    ...(c.removed ? { removed: c.removed } : {}),
+    ...(c.recheckOf ? { recheckOf: c.recheckOf } : {}),
+    versions: c.versions,
+    cached: c.cached,
     onTrial: (t, done, planned, spent) => {
       const what = t.error ? `error: ${t.error.slice(0, 80)}` : t.flaky ? "checker disagreed with itself" : t.pass ? "pass" : "fail";
       const line = `  [${done}/${planned}] ${t.rule} ${t.arm} #${t.trial}: ${what} (${t.seconds}s${t.costUsd !== undefined ? `, $${t.costUsd.toFixed(3)}` : ""}; $${spent.toFixed(2)} so far)`;
@@ -365,6 +517,33 @@ function finish(result: RunResult, io: CliIo, v: { json: boolean; quiet: boolean
     io.stdout(`\n  Report: ${rel(`${result.id}.html`)}${style.plain ? ", " : " · "}card: ${rel(`${result.id}-card.svg`)}${style.plain ? ", " : " · "}data and logs: ${rel(`${result.id}.json`)}`);
   }
   return s.verdicts.some((x) => x.verdict === "ignored") ? 1 : 0;
+}
+
+/** SF3: per probe, the full rules file against the minimal one; behavior holds unless the minimal file does clearly worse. */
+function finishMinimal(result: RunResult, io: CliIo, v: { json: boolean }): number {
+  const count = (rule: string, arm: string) => {
+    const ts = result.trials.filter((t) => t.rule === rule && t.arm === arm && t.pass !== undefined);
+    return { pass: ts.filter((t) => t.pass).length, n: ts.length };
+  };
+  const rows = [...new Set(result.trials.map((t) => t.rule))].map((rule) => {
+    const full = count(rule, "with");
+    const minimal = count(rule, "minimal");
+    const worse = full.n > 0 && minimal.n > 0 && fisherGreater(full.pass, full.n, minimal.pass, minimal.n) < 0.05;
+    return { rule, text: result.rules.find((r) => r.id === rule)?.text ?? "", removed: result.removed?.includes(rule) ?? false, full, minimal, worse };
+  });
+  const worse = rows.filter((r) => r.worse);
+  if (v.json) io.stdout(JSON.stringify({ id: result.id, removed: result.removed ?? [], stopped: result.stopped ?? null, holds: !worse.length, rules: rows }, null, 2));
+  else {
+    io.stdout("");
+    for (const r of rows) io.stdout(`  ${r.rule.padEnd(8)} full: ${`${r.full.pass}/${r.full.n}`.padEnd(6)} minimal: ${`${r.minimal.pass}/${r.minimal.n}`.padEnd(6)} ${r.worse ? "WORSE" : "holds"}  ${r.removed ? "(removed) " : ""}${r.text.length > 60 ? `${r.text.slice(0, 59)}…` : r.text}`);
+    io.stdout(
+      worse.length
+        ? `\n  The minimal file changed behavior on ${worse.length} probe${worse.length === 1 ? "" : "s"} (${worse.map((r) => r.rule).join(", ")}). Put back the removed rules those probes depend on.`
+        : `\n  Behavior holds on all ${rows.length} probes. The minimal file is in ruleproof/minimal/: copy it over your rules file.`,
+    );
+    if (result.stopped) io.stdout(`  Stopped early: ${result.stopped}.`);
+  }
+  return worse.length ? 1 : 0;
 }
 
 function finishRewrite(result: RunResult, io: CliIo, v: { json: boolean }): number {

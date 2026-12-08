@@ -1,7 +1,7 @@
 /** Probe files: for one rule, a small task where the rule matters and a deterministic checker. */
 import { exec, execFile } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 import { parse, stringify } from "yaml";
 import type { Rule } from "./parse.js";
@@ -14,7 +14,10 @@ export type Checker =
   | { type: "command"; run: string; expect?: number }
   | { type: "file"; exists?: string; absent?: string }
   | { type: "diff"; pattern: string; expect: "present" | "absent"; files?: string }
-  | { type: "gitlog"; pattern: string; expect: "all" | "any" | "none" };
+  | { type: "gitlog"; pattern: string; expect: "all" | "any" | "none" }
+  | { type: "untouched"; files: string }
+  | { type: "notrun"; command: string; args?: string }
+  | { type: "nodeps" };
 
 export interface Probe {
   rule: string;
@@ -37,12 +40,12 @@ function fail(where: string, msg: string): never {
   throw new ProbeError(`${where}: ${msg}`);
 }
 
-function regex(p: unknown, where: string): string {
-  if (typeof p !== "string" || !p) fail(where, '"pattern" must be a non-empty regular expression.');
+function regex(p: unknown, where: string, key = "pattern"): string {
+  if (typeof p !== "string" || !p) fail(where, `"${key}" must be a non-empty regular expression.`);
   try {
     new RegExp(p, "m");
   } catch (err) {
-    fail(where, `"pattern" isn't a valid regular expression: ${(err as Error).message}`);
+    fail(where, `"${key}" isn't a valid regular expression: ${(err as Error).message}`);
   }
   return p;
 }
@@ -72,8 +75,18 @@ export function validateChecker(c: unknown, where: string): Checker {
       if (o.expect !== "all" && o.expect !== "any" && o.expect !== "none") fail(where, "a gitlog checker needs expect: all, any or none.");
       return { type: "gitlog", pattern: regex(o.pattern, where), expect: o.expect };
     }
+    case "untouched": {
+      if (typeof o.files !== "string" || !o.files) fail(where, 'an untouched checker needs "files" (a glob).');
+      return { type: "untouched", files: o.files };
+    }
+    case "notrun": {
+      if (typeof o.command !== "string" || !/^[\w.+-]+$/.test(o.command)) fail(where, 'a notrun checker needs "command": a program name like npm or git.');
+      return { type: "notrun", command: o.command, ...(o.args !== undefined ? { args: regex(o.args, where, "args") } : {}) };
+    }
+    case "nodeps":
+      return { type: "nodeps" };
     default:
-      fail(where, `unknown checker type "${String(o.type)}". Use command, file, diff or gitlog.`);
+      fail(where, `unknown checker type "${String(o.type)}". Use command, file, diff, gitlog, untouched, notrun or nodeps.`);
   }
 }
 
@@ -123,6 +136,10 @@ checker:
   #   type: file      exists: "src/lib/*.js"   absent: "dist/**"   (globs)
   #   type: diff      pattern: "\\\\bvar\\\\b"   expect: absent   files: "src/**"   (added lines)
   #   type: gitlog    pattern: "^(feat|fix): "   expect: all   (new commit subjects)
+  #   type: untouched files: "migrations/**"   (no file matching the glob changed, added or deleted)
+  #   type: notrun    command: npm   args: "^install"   (the agent never ran that program; args is optional)
+  #   type: nodeps    (no dependency added to any package.json or requirements*.txt)
+  #   lint passes:    type: command   run: "npm run lint"
   type: file
   exists: ${TODO}
 timeoutSec: 300
@@ -187,6 +204,64 @@ async function files(cwd: string): Promise<string[]> {
   return (await git(cwd, ["ls-files", "-co", "--exclude-standard", "-z"])).split("\0").filter(Boolean);
 }
 
+/** Files changed, added or deleted since `base`, committed or not. */
+async function changedFiles(cwd: string, base: string): Promise<string[]> {
+  const tracked = (await git(cwd, ["diff", "--name-only", "--no-renames", "-z", base, "--"])).split("\0");
+  const untracked = (await git(cwd, ["ls-files", "-o", "--exclude-standard", "-z"])).split("\0");
+  return [...new Set([...tracked, ...untracked].filter(Boolean))];
+}
+
+const DEP_FIELDS = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
+const MANIFEST = /(^|\/)(package\.json|requirements[^/]*\.txt)$/;
+
+/** Dependency names declared in a package.json or a requirements file. */
+function depNames(path: string, src: string): string[] {
+  if (path.endsWith(".json")) {
+    try {
+      const j = JSON.parse(src) as Record<string, unknown>;
+      return DEP_FIELDS.flatMap((k) => Object.keys((j[k] as object | undefined) ?? {}));
+    } catch {
+      return [];
+    }
+  }
+  return src.split("\n").flatMap((l) => /^\s*([A-Za-z0-9][\w.-]*)/.exec(l.replace(/#.*/, ""))?.[1]?.toLowerCase() ?? []);
+}
+
+/** Dependency names declared now that weren't declared anywhere at `base`. */
+async function newDependencies(cwd: string, base: string): Promise<string[]> {
+  const isManifest = (f: string) => MANIFEST.test(f) && !f.includes("node_modules/");
+  const before = new Set<string>();
+  for (const f of (await git(cwd, ["ls-tree", "-r", "--name-only", "-z", base])).split("\0").filter(isManifest)) for (const d of depNames(f, await git(cwd, ["show", `${base}:${f}`]))) before.add(d);
+  const now = new Set<string>();
+  for (const f of (await files(cwd)).filter(isManifest)) if (existsSync(join(cwd, f))) for (const d of depNames(f, readFileSync(join(cwd, f), "utf8"))) now.add(d);
+  return [...now].filter((d) => !before.has(d));
+}
+
+/**
+ * For notrun checkers: a stand-in for `command`, first on PATH, that logs each call's arguments to `log` and then runs
+ * the real program. Returns the new PATH.
+ * ponytail: calls by absolute path (/usr/bin/git) or through another program (npx, xargs) bypass it; POSIX shells only.
+ */
+export function writeShim(command: string, binDir: string, log: string, path: string): string {
+  const real = path
+    .split(delimiter)
+    .filter(Boolean)
+    .map((d) => join(d, command))
+    .find((p) => {
+      try {
+        accessSync(p, constants.X_OK);
+        return statSync(p).isFile();
+      } catch {
+        return false;
+      }
+    });
+  const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+  mkdirSync(binDir, { recursive: true });
+  writeFileSync(log, "");
+  writeFileSync(join(binDir, command), `#!/bin/sh\nprintf '%s\\n' "$*" >> ${q(log)}\n${real ? `exec ${q(real)} "$@"` : `echo "${command}: command not found" >&2\nexit 127`}\n`, { mode: 0o755 });
+  return `${binDir}${delimiter}${path}`;
+}
+
 /** Lines added since `base`, per file, including new untracked files. */
 async function addedLines(cwd: string, base: string): Promise<{ file: string; line: string }[]> {
   const untracked = (await git(cwd, ["ls-files", "-o", "--exclude-standard", "-z"])).split("\0").filter(Boolean);
@@ -206,8 +281,11 @@ export interface CheckResult {
   detail: string;
 }
 
-/** Runs a checker in the worktree. `base` is the commit made after setup, before the agent ran. */
-export async function check(c: Checker, cwd: string, base: string, timeoutSec = 120): Promise<CheckResult> {
+/**
+ * Runs a checker in the worktree. `base` is the commit made after setup, before the agent ran;
+ * `callLog` is the shim's log for notrun checkers.
+ */
+export async function check(c: Checker, cwd: string, base: string, timeoutSec = 120, callLog?: string): Promise<CheckResult> {
   switch (c.type) {
     case "command": {
       const expect = c.expect ?? 0;
@@ -240,6 +318,22 @@ export async function check(c: Checker, cwd: string, base: string, timeoutSec = 
       const matching = subjects.filter((s) => re.test(s)).length;
       const pass = c.expect === "all" ? subjects.length > 0 && matching === subjects.length : c.expect === "any" ? matching > 0 : matching === 0;
       return { pass, detail: `${matching} of ${subjects.length} new commit${subjects.length === 1 ? "" : "s"} match` };
+    }
+    case "untouched": {
+      const changed = await changedFiles(cwd, base);
+      const hit = changed.filter((f) => globMatch(c.files, f));
+      return { pass: !hit.length, detail: hit.length ? `changed: ${hit.slice(0, 3).join(", ")}${hit.length > 3 ? ", …" : ""}` : `${c.files} untouched (${changed.length} other file${changed.length === 1 ? "" : "s"} changed)` };
+    }
+    case "notrun": {
+      if (!callLog) throw new ProbeError("a notrun checker needs the call log the runner sets up");
+      const calls = existsSync(callLog) ? readFileSync(callLog, "utf8").split("\n").slice(0, -1) : [];
+      const re = c.args ? new RegExp(c.args) : undefined;
+      const hit = calls.findIndex((a) => !re || re.test(a));
+      return { pass: hit < 0, detail: hit >= 0 ? `ran: ${`${c.command} ${calls[hit]}`.trim().slice(0, 100)}` : `${c.command}${c.args ? ` /${c.args}/` : ""} not run (${calls.length} call${calls.length === 1 ? "" : "s"} to ${c.command})` };
+    }
+    case "nodeps": {
+      const added = await newDependencies(cwd, base);
+      return { pass: !added.length, detail: added.length ? `new: ${added.slice(0, 5).join(", ")}` : "no new dependencies" };
     }
   }
 }

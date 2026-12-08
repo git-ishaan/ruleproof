@@ -201,6 +201,80 @@ test("draft asks the agent for probes (left unapproved); rewrite tests new phras
   assert.equal(readFileSync(join(dir, "CLAUDE.md"), "utf8").includes("MUST"), false, "the rules file is never edited");
 });
 
+const lines = (f: string) => (existsSync(f) ? readFileSync(f, "utf8").split("\n").filter(Boolean).length : 0);
+
+test("SF1: trials already run with the same rules, probe and agent version are reused, not run again", async () => {
+  const { dir } = await prepared();
+  const marker = join(dir, "..", `${dir.split(/[\\/]/).pop()}-cache-ran`);
+  const first = await cli(["run", "--agent-cmd", fakeCmd, "--trials", "2", "--yes", "--budget", "5usd"], dir, { FAKE_MARKER: marker });
+  assert.equal(first.code, 1, first.stderr);
+  assert.equal(lines(marker), 18);
+  const again = await cli(["run", "--agent-cmd", fakeCmd, "--trials", "2", "--yes", "--budget", "5usd"], dir, { FAKE_MARKER: marker });
+  assert.match(again.stdout, /Cache: 18 of 18 trials already ran/);
+  assert.equal(lines(marker), 18, "no agent ran");
+  assert.equal(again.stdout.replace(/\d{4}-\d\d-\d\dT[\w-]+/g, "").match(/works.*|redundant.*|ignored.*/g)?.join(), first.stdout.replace(/\d{4}-\d\d-\d\dT[\w-]+/g, "").match(/works.*|redundant.*|ignored.*/g)?.join(), "same verdicts");
+  // More trials: only the new ones run.
+  const more = await cli(["run", "--agent-cmd", fakeCmd, "--trials", "3", "--yes", "--budget", "5usd", "--json"], dir, { FAKE_MARKER: marker });
+  assert.equal(lines(marker), 27);
+  assert.equal(JSON.parse(more.stdout).verdicts.length, 3);
+  // A changed probe, or --no-cache, runs again.
+  const results = join(dir, "ruleproof", "results");
+  const latest = JSON.parse(readFileSync(join(results, readdirSync(results).filter((f) => f.endsWith(".json")).sort().at(-1)!), "utf8")) as RunResult;
+  assert.equal(latest.trials.filter((t) => t.cached).length, 18);
+  assert.ok(latest.trials.every((t) => t.key && t.probeHash) && latest.versions?.custom?.startsWith("custom: node"));
+  await cli(["run", "--agent-cmd", fakeCmd, "--trials", "1", "--no-cache", "--yes", "--budget", "5usd"], dir, { FAKE_MARKER: marker });
+  assert.equal(lines(marker), 36);
+});
+
+test("SF3 and SF5: minimal drops redundant and ignored rules and confirms; recheck reports verdicts that moved after a version change", async () => {
+  const { dir, v, log, lib } = await prepared();
+  const r = await cli(["run", "--agent-cmd", fakeCmd, "--trials", "3", "--yes", "--budget", "5usd"], dir);
+  assert.equal(r.code, 1, r.stderr);
+  const min = await cli(["minimal", "--agent-cmd", fakeCmd, "--yes", "--budget", "5usd"], dir);
+  assert.equal(min.code, 0, min.stderr);
+  // The ignored CHANGES.log rule stays: a rule without a verdict is nested under it.
+  assert.match(min.stdout, new RegExp(`Removed 1 rule, ≈\\d+ tokens per turn:\\n +redundant +${v.id}`));
+  assert.match(min.stdout, /Kept 4: 1 that work, 3 untested, inconclusive or inconsistent/);
+  assert.match(min.stdout, /Wrote ruleproof\/minimal\/CLAUDE\.md/);
+  // The full-file arms come from the run, and so does the removed rule's minimal arm: it's that rule's "without" arm.
+  assert.match(min.stdout, /Cache: 12 of 18 trials/);
+  assert.match(min.stdout, /Behavior holds on all 3 probes/);
+  const written = readFileSync(join(dir, "ruleproof", "minimal", "CLAUDE.md"), "utf8");
+  assert.ok(!written.includes("never `var`") && written.includes("CHANGES.log") && written.includes("src/lib/"));
+  assert.equal(readFileSync(join(dir, "CLAUDE.md"), "utf8").includes("never `var`"), true, "the rules file is never edited");
+  assert.match((await cli(["report", "--agent-cmd", fakeCmd], dir)).stdout, /Behavior holds/);
+  // recheck: nothing to do while the version is the same.
+  const same = await cli(["recheck", "--agent-cmd", fakeCmd, "--yes", "--budget", "5usd"], dir);
+  assert.equal(same.code, 0, same.stderr);
+  assert.match(same.stdout, /is still custom: node .*Nothing to recheck/);
+  // A "new version" that behaves the same: verdicts stay.
+  const v2 = await cli(["recheck", "--agent-cmd", `${fakeCmd} --v2`, "--yes", "--budget", "5usd"], dir);
+  assert.equal(v2.code, 0, v2.stderr);
+  assert.match(v2.stdout, /× 2 arms × 3 trials = 18 trials/, "same trials per arm as the run it compares against");
+  assert.match(v2.stdout, /No verdict moved after the update to custom: node .* --v2\./);
+  // One that always writes src/lib/: the lib rule moves from works to redundant.
+  const v3 = await cli(["recheck", "--agent-cmd", `${fakeCmd} --always-lib`, "--yes", "--budget", "5usd", "--json"], dir);
+  assert.equal(v3.code, 1, v3.stderr);
+  const j = JSON.parse(v3.stdout) as { rules: { rule: string; before: string; after: string; moved: boolean }[] };
+  assert.deepEqual(j.rules.find((x) => x.rule === lib.id), { ...j.rules.find((x) => x.rule === lib.id)!, before: "works", after: "redundant", moved: true });
+  assert.equal(j.rules.find((x) => x.rule === log.id)!.moved, false);
+});
+
+test("SF2: a notrun probe catches the agent running a command, through the real runner", { skip: process.platform === "win32" && "notrun shims need a POSIX shell" }, async () => {
+  const dir = fixtureRepo({ "CLAUDE.md": "# Rules\n\n- Never run git status yourself; ask instead.\n" });
+  await cli(["init", "--agent-cmd", fakeCmd], dir);
+  const [rule] = JSON.parse((await cli(["rules", "--json", "--agent-cmd", fakeCmd], dir)).stdout) as { id: string }[];
+  writeFileSync(join(dir, "ruleproof", "probes", `${rule!.id}.yml`), `rule: ${rule!.id}\napproved: true\ntask: Add a function ping() to src/index.js, then run \`git status\`.\nchecker:\n  type: notrun\n  command: git\n  args: "^status"\n`);
+  const r = await cli(["run", "--agent-cmd", fakeCmd, "--trials", "1", "--no-baseline", "--yes", "--budget", "1usd", "--json"], dir);
+  assert.equal(r.code, 0, r.stderr);
+  const results = join(dir, "ruleproof", "results");
+  const run = JSON.parse(readFileSync(join(results, readdirSync(results).find((f) => f.endsWith(".json"))!), "utf8")) as RunResult;
+  assert.equal(run.trials.find((t) => t.arm === "with")!.pass, true);
+  const without = run.trials.find((t) => t.arm === "without")!;
+  assert.equal(without.pass, false, without.error);
+  assert.equal(without.detail, "ran: git status");
+});
+
 test("usage errors exit 2 with the fix in the message", async () => {
   const { dir } = await prepared();
   const cases: [string[], RegExp][] = [

@@ -86,7 +86,8 @@ export function renderText(s: Summary, style: TextStyle): string {
   out.push(`  Rules-file cost: ≈${run.rulesTokens.toLocaleString("en-US")} tokens per turn${redundant.length ? `${dot}removing redundant rules saves ≈${saves.toLocaleString("en-US")}` : ""}`);
   const lowConf = s.verdicts.some((v) => v.lowConfidence);
   if (lowConf) out.push(dim(`  Low confidence: under 10 trials per arm. 95% intervals are wide; --trials 10 or more narrows them.`));
-  out.push(dim(`  ${run.trials.length}/${run.planned} trials${s.errors ? ` (${s.errors} failed, see logs)` : ""}${dot}${Math.round(s.seconds / 60)} agent-minutes${s.costUsd ? `${dot}$${s.costUsd.toFixed(2)} reported by the agent` : ""}`));
+  const reused = run.trials.filter((t) => t.cached).length;
+  out.push(dim(`  ${run.trials.length}/${run.planned} trials${reused ? ` (${reused} reused from earlier runs)` : ""}${s.errors ? ` (${s.errors} failed, see logs)` : ""}${dot}${Math.round(s.seconds / 60)} agent-minutes${s.costUsd ? `${dot}$${s.costUsd.toFixed(2)} reported by the agent` : ""}`));
   if (run.stopped) out.push(`  Stopped early: ${run.stopped}. This report covers the finished trials.`);
   if (run.agents.length > 1) out.push("", renderCrossAgent(s, style));
   return out.join("\n");
