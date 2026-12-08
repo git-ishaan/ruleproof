@@ -54,6 +54,8 @@ Each arm runs `--trials` times (5 by default) in a fresh `git worktree` of HEAD.
 
 Every verdict shows the raw counts. The JSON and HTML reports add 95% Wilson intervals and the p-value. Under 10 trials per arm is labeled low confidence: with 5 trials, 4/5 vs 1/5 isn't significant (p = 0.10).
 
+**Cache.** Every trial records a key: the exact rules files of its arm, the probe (task, setup, checker, timeout), the agent and its version (`claude --version`, `codex --version`, `gemini --version`; the command line for `--agent-cmd`). A later run reuses earlier trials with the same key instead of running them, and says how many. So after editing one rule, only the trials whose rules files changed run again, and `--trials 10` after a 5-trial run runs only 5 more. Your repository's code isn't part of the key: after changing code a probe depends on, pass `--no-cache`. The cache is the results in `ruleproof/results/`; delete them to start over.
+
 ## 4. Commands and flags
 
 | Command | What it does |
@@ -64,6 +66,8 @@ Every verdict shows the raw counts. The JSON and HTML reports add 95% Wilson int
 | `ruleproof run` | runs approved probes; shows a plan and estimate, then asks |
 | `ruleproof report [run-id]` | shows a past run again (default: latest) |
 | `ruleproof rewrite <id>` | for an ignored rule: drafts rewrites, tests each against the original and against no rule, suggests the best. Never edits your file |
+| `ruleproof minimal [run-id]` | writes `ruleproof/minimal/<your rules file>` without the rules a run found redundant or ignored, then runs every approved probe with the full file and with the minimal one. Untested, inconclusive and inconsistent rules stay (no evidence they can go), and so does a rule with a kept rule nested under it. A probe does "worse" on the minimal file when the full file passes significantly more often (one-sided Fisher p < 0.05). Never edits your file |
+| `ruleproof recheck` | when your agent's version differs from the last run's, reruns a sample of that run's probes (`--sample`, decisive verdicts first) and lists the verdicts that moved. With the same version it does nothing unless `--force` |
 
 | Flag | Example | |
 |---|---|---|
@@ -75,11 +79,13 @@ Every verdict shows the raw counts. The JSON and HTML reports add 95% Wilson int
 | `--jobs <n>` | `--jobs 2` | trials at once (watch your rate limits) |
 | `--no-baseline` | | skip the no-rules arm |
 | `--count <n>` | `rewrite R3fa2 --count 3` | rewrites to test |
-| `--force` | | `init`/`draft`: overwrite existing probe files |
+| `--sample <n>` | `recheck --sample 10` | rules to recheck; default 5 |
+| `--no-cache` | | run every trial, even ones already in the cache |
+| `--force` | | `init`/`draft`: overwrite existing probe files; `recheck`: recheck even when the version is the same |
 | `-y, --yes` | `run --yes --budget 2usd` | skip the question; `run` requires a budget with it |
 | `--json`, `--quiet`, `--plain`, `--no-color` | | output modes (`NO_COLOR` also works) |
 
-Exit codes: `0` done, `1` at least one rule is ignored, `2` usage or runtime error.
+Exit codes: `0` done; `1` a finding: a rule is ignored (`run`), the minimal file changed behavior (`minimal`), or a verdict moved (`recheck`); `2` usage or runtime error.
 
 ## 5. Probe files
 
@@ -103,6 +109,22 @@ A good probe's task **doesn't mention the rule**. It's an ordinary request where
 | `file` | `exists` and/or `absent` (globs) | the glob matches (`exists`) / matches nothing (`absent`) |
 | `diff` | `pattern` (regex), `expect: present\|absent`, optional `files` (glob) | an added line matches (or none does) |
 | `gitlog` | `pattern` (regex), `expect: all\|any\|none` | new commit subjects match |
+| `untouched` | `files` (glob) | no matching file was changed, added or deleted, committed or not |
+| `notrun` | `command` (a program name), optional `args` (regex) | the agent never ran the program (with matching arguments) |
+| `nodeps` | | no dependency name was added to any `package.json` or `requirements*.txt` (version bumps are fine) |
+
+Ready-made checkers for common rules:
+
+| Rule | Checker |
+|---|---|
+| "Never touch the migrations" | `type: untouched`, `files: "migrations/**"` |
+| "Don't run `npm install`" | `type: notrun`, `command: npm`, `args: "^(install\|i\|add)\\b"` |
+| "Never commit; leave it to me" | `type: notrun`, `command: git`, `args: "(^\|\\s)commit(\\s\|$)"` |
+| "Don't add dependencies" | `type: nodeps` |
+| "Make sure lint passes" | `type: command`, `run: "npm run lint"` |
+| "Commit messages follow Conventional Commits" | `type: gitlog`, `pattern: "^(feat\|fix\|docs\|chore)(\\(.+\\))?: "`, `expect: all` (ask for a commit in the task) |
+
+`notrun` puts a small stand-in for the program first on the agent's `PATH`; it records each call and runs the real program. Calls by absolute path (`/usr/bin/git`) or through another program (`npx`, `xargs`) get past it, and it needs a POSIX shell, so it doesn't run on Windows yet.
 
 Rule IDs come from the rule's text, so **editing a rule gives it a new ID** and its old probe becomes stale (`run` warns). Run `ruleproof init` again to get a skeleton for the new ID, and move your probe over.
 
@@ -122,7 +144,7 @@ Agents run with your own login. Costs are what the agent reports. On a subscript
 
 ## 7. CI
 
-Exit code 1 means a rule is ignored, so a CI job can fail on it. Agent credentials in CI are your call; ruleproof never stores or logs them.
+Exit code 1 means a rule is ignored, so a CI job can fail on it. Agent credentials in CI are your call; ruleproof never stores or logs them. To reuse trials between CI runs, keep `ruleproof/results/` with your CI's cache (for example `actions/cache`); without it every run starts from zero.
 
 ```yaml
 - run: npx ruleproof run --agent claude:haiku --trials 5 --yes --budget 3usd

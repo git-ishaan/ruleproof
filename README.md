@@ -28,6 +28,8 @@ ruleproof init
 - **Which rules are ignored**, even when they're in the file, and rewrites that might fix them (`ruleproof rewrite`).
 - **Raw counts, 95% intervals and a p-value** for every verdict, labeled low-confidence when the sample is small.
 - **The same rules across agents:** Claude Code, Codex, Gemini CLI, or any CLI, side by side.
+- **A smaller rules file that still works:** `ruleproof minimal` drops the redundant and ignored rules, then runs every probe again to confirm nothing changed.
+- **What a model update changed:** `ruleproof recheck` reruns a sample of probes after your agent's version changes and lists the verdicts that moved.
 
 ## Privacy
 
@@ -50,11 +52,11 @@ rule: R3eb3
 approved: true
 task: Add a function multiply(a, b) that returns the product, and export it from src/index.js.
 checker:
-  type: file                # or: command, diff, gitlog
+  type: file                # or: command, diff, gitlog, untouched, notrun, nodeps
   exists: "src/lib/multiply.js"
 ```
 
-`ruleproof draft` asks your agent (read-only) to draft probes; you review and approve them. Common flags: `--agent claude:haiku` or `--agent claude,codex`, `--trials 10`, `--budget 5usd` or `--budget 30m`, `--only R3eb3`, `--jobs 2`, `--no-baseline`, `--json`.
+`ruleproof draft` asks your agent (read-only) to draft probes; you review and approve them. Common flags: `--agent claude:haiku` or `--agent claude,codex`, `--trials 10`, `--budget 5usd` or `--budget 30m`, `--only R3eb3`, `--jobs 2`, `--no-baseline`, `--no-cache`, `--json`.
 
 ruleproof never spends without first showing a plan and an estimate and getting a yes, or `--yes` together with a `--budget`. A budget stops the run cleanly and still writes the report. The [usage guide](docs/guide.md) covers everything.
 
@@ -63,6 +65,7 @@ ruleproof never spends without first showing a plan and an estimate and getting 
 1. **Split:** the rules file becomes individual rules with stable IDs (a hash of the text).
 2. **Ablate:** each probe runs with all rules, all rules minus this one, and no rules, 5 times each, every time in a fresh git worktree. The rules file is hashed before the agent starts, so each arm is exactly what it claims to be. Your personal agent settings are kept out.
 3. **Judge:** works if the rule adds 40+ points with Fisher p < 0.1; redundant if it's 80%+ either way; ignored if 40% or less even with it; otherwise inconsistent. A checker that disagrees with itself makes the result inconclusive.
+4. **Reuse:** a trial that already ran with the same rules files, probe, agent and agent version isn't run again, so after editing one rule only that rule's trials cost anything.
 
 ## Compared with alternatives
 

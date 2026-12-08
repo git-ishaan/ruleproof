@@ -15,3 +15,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Reports: terminal, JSON, a sortable HTML page and a share card.
 - Cross-agent runs (`--agent claude,codex`, or repeated `--agent-cmd`) with a comparison table.
 - `ruleproof rewrite`: tests rewrites of an ignored rule against the original and against no rule.
+- Result cache: trials are keyed by the arm's rules files, the probe, the agent and its version; later runs reuse matching trials (`--no-cache` to run them again).
+- Checkers `untouched` (files left alone), `notrun` (a program the agent never ran) and `nodeps` (no new dependency in `package.json` or `requirements*.txt`), and ready-made checkers for common rules in the guide.
+- `ruleproof minimal`: a rules file without the redundant and ignored rules, confirmed by running every probe with the full and the minimal file.
+- `ruleproof recheck`: after the agent's version changes, reruns a sample of probes and reports verdicts that moved.
+- The agent's CLI version and the model it reported are recorded with every run.

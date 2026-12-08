@@ -51,6 +51,8 @@ const first = readdirSync(join(dir, "ruleproof", "results")).filter((f) => f.end
 run(`report ${first}`, ["report", first], [0, 1]);
 run(`rewrite ${log.id} --count 3 --trials 2 --yes --budget 2usd`, ["rewrite", log.id, "--count", "3", "--trials", "2", "--yes", "--budget", "2usd"]);
 run('run --agent-cmd "my-agent --headless" --rules-name AGENTS.md (shown with the scripted agent)', ["run", "--rules-name", "CLAUDE.md", "--only", v.id, "--trials", "2", "--yes", "--budget", "1usd"], [0, 1]);
+run("minimal --yes --budget 2usd", ["minimal", "--yes", "--budget", "2usd"], [0, 1]);
+run("recheck --yes --budget 2usd", ["recheck", "--yes", "--budget", "2usd"]);
 run("--version", ["--version"]);
 if (!readFileSync(join(dir, "CLAUDE.md"), "utf8").includes("never `var`")) failed++, console.error("the rules file changed!");
 if (failed) {
