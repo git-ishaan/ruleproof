@@ -7,9 +7,7 @@
 - **An agent CLI, signed in:** [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`), Codex (`codex`), Gemini CLI (`gemini`), or any headless CLI through `--agent-cmd`
 
 ```bash
-npx ruleproof init        # once published to npm
-# until then:
-git clone https://github.com/git-ishaan/ruleproof.git && cd ruleproof && npm install && npm link
+npm install -g ruleproof     # or run it once with: npx ruleproof init
 ```
 
 ## 2. Quick start

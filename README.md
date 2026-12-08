@@ -17,7 +17,8 @@ ruleproof · CLAUDE.md · 5 rules (3 tested) · claude:haiku · 5 trials per arm
 <sub>Real output from Claude Code (Haiku) on the fixture repo in Phase 0; see [docs/phase0.md](docs/phase0.md).</sub>
 
 ```bash
-npx ruleproof init
+npm install -g ruleproof     # Node 22.18+; or run it once with: npx ruleproof init
+ruleproof init
 ```
 
 ## What it shows you
